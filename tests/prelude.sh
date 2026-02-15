@@ -68,6 +68,13 @@ esac
 require-git()
 {
     local req="$1"
+    local branch=""
+
+    # Support a `#branch` fragment on the URL.
+    if [[ "$req" == *#* ]]; then
+        branch="${req#*#}"
+        req="${req%%#*}"
+    fi
     local dir=$(basename $req)
     dir=${dir%%.git}
 
@@ -80,8 +87,12 @@ require-git()
     dir=$ktest_deps_dir/$dir
 
     if [[ ! -d $dir ]]; then
-	mkdir -p "$ktest_deps_dir"
-	git clone $req $dir
+    	mkdir -p "$ktest_deps_dir"
+        if [[ -n "$branch" ]]; then
+            git clone --single-branch -b "$branch" "$req" "$dir"
+        else
+            git clone "$req" "$dir"
+        fi
     fi
 }
 
