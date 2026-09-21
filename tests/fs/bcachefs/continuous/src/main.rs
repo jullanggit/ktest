@@ -11,13 +11,15 @@ use std::{
     collections::HashMap,
     fs::{self, remove_file},
     path::{Path, PathBuf},
+    println,
     process::{Command, Stdio},
     thread::sleep,
     time::Duration,
 };
 
 use clap::Parser;
-use rand::{rngs::SmallRng, seq::SliceRandom, thread_rng, Rng, RngCore, SeedableRng};
+use log::log_enabled;
+use rand::{Rng, RngCore, SeedableRng, rngs::SmallRng, seq::SliceRandom, thread_rng};
 
 use crate::alloc::max_data;
 
@@ -48,9 +50,11 @@ struct Cli {
 }
 
 fn main() {
+    env_logger::init();
+
     let cli = Cli::parse();
 
-    let seed = cli.seed.unwrap_or_else(|| thread_rng().gen());
+    let seed = cli.seed.unwrap_or_else(|| thread_rng().r#gen());
     println!("Using seed: {seed}");
     let mut rng = SmallRng::seed_from_u64(seed);
 
@@ -80,7 +84,7 @@ struct DeviceInfo {
 }
 
 fn make_fs(cli: &Cli, rng: &mut SmallRng) -> FsInfo {
-    let ec: bool = rng.gen();
+    let ec: bool = rng.r#gen();
     println!("ec = {ec}");
 
     let max_replicas = if ec {
@@ -241,7 +245,9 @@ fn run_operations(cli: &Cli, mut fs_info: FsInfo, rng: &mut SmallRng) {
 
         let usage = || {
             let mut command = Command::new("bcachefs");
-            command.args(["fs", "usage", "-h"]).arg(&cli.mountpoint);
+            command
+                .args(["fs", "usage", "-h", "--all"])
+                .arg(&cli.mountpoint);
 
             String::from_utf8(command.output().unwrap().stdout).unwrap()
         };
@@ -350,6 +356,16 @@ fn make_num_files(
         }
     }
     wait_for_reconcile(mountpoint, file_size, rng);
+
+    if log_enabled!(log::Level::Debug) {
+        let mut command = Command::new("bcachefs");
+        command
+            .args(["fs", "usage", "-h", "--all"])
+            .arg(&mountpoint);
+
+        let usage = String::from_utf8(command.output().unwrap().stdout).unwrap();
+        println!("{usage}");
+    }
 }
 
 fn write_random(path: &Path, amount: u64, rng: &mut SmallRng) {

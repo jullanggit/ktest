@@ -1,6 +1,15 @@
-use std::collections::HashMap;
+/// TODO:
+/// - handle/account for
+///     - btree
+///     - journal
+///     - sb
+///     - fragmentation
+///
+use std::collections::{HashMap, HashSet};
 
-use crate::FsInfo;
+use log::debug;
+
+use crate::{FsInfo, bytes_to_human_size, human_size_to_bytes};
 
 pub fn max_data(fs_info: &FsInfo) -> u64 {
     let mut total_data = 0;
@@ -38,17 +47,42 @@ pub fn max_data(fs_info: &FsInfo) -> u64 {
         })
         .collect::<HashMap<_, _>>();
 
+    let gc_reserve = raw_capacity * fs_info.gc_reserve_percent as u64 / 100;
+    let excess_reserve = gc_reserve.saturating_sub(per_device_reserved);
+
+    debug!(
+        "remaining dev capacities: {:?}\ngc_reserve={} excess_reserve={}",
+        &remaining_dev_capacities
+            .iter()
+            .map(|(key, value)| (key, bytes_to_human_size(*value)))
+            .collect::<HashMap<_, _>>(),
+        bytes_to_human_size(gc_reserve),
+        bytes_to_human_size(excess_reserve),
+    );
+
+    let mut debug_allocs = HashMap::new();
+
     let mut ec_failed = false;
     loop {
         let allocated = if fs_info.ec && !ec_failed {
-            if let Some(allocated) = try_alloc_ec(fs_info, &mut remaining_dev_capacities) {
+            if let Some(allocated) = try_alloc_ec(
+                fs_info,
+                &mut remaining_dev_capacities,
+                excess_reserve,
+                &mut debug_allocs,
+            ) {
                 Some(allocated)
             } else {
                 ec_failed = true;
                 continue;
             }
         } else {
-            try_alloc(fs_info, &mut remaining_dev_capacities)
+            try_alloc(
+                fs_info,
+                &mut remaining_dev_capacities,
+                excess_reserve,
+                &mut debug_allocs,
+            )
         };
 
         if let Some(allocated) = allocated {
@@ -58,15 +92,27 @@ pub fn max_data(fs_info: &FsInfo) -> u64 {
         }
     }
 
-    let gc_reserve = raw_capacity * fs_info.gc_reserve_percent as u64 / 100;
-    let excess_reserve = gc_reserve.saturating_sub(per_device_reserved);
+    debug!(
+        "remaining dev capacities: {:?}\nallocs: {:?}\ntotal_data={}",
+        &remaining_dev_capacities
+            .iter()
+            .map(|(key, value)| (key, bytes_to_human_size(*value)))
+            .collect::<HashMap<_, _>>(),
+        debug_allocs
+            .iter()
+            .map(|(key, value)| (key, bytes_to_human_size(*value)))
+            .collect::<HashMap<_, _>>(),
+        bytes_to_human_size(total_data),
+    );
 
-    total_data.saturating_sub(excess_reserve)
+    total_data
 }
 
 fn try_alloc_ec(
     fs_info: &FsInfo,
     remaining_dev_capacities: &mut HashMap<String, u64>,
+    global_reserve: u64,
+    debug_allocs: &mut HashMap<Vec<String>, u64>,
 ) -> Option<u64> {
     assert!(fs_info.ec);
 
@@ -74,9 +120,9 @@ fn try_alloc_ec(
     for dev_info in fs_info.device_infos.values() {
         *bucket_sizes.entry(dev_info.bucket_size).or_default() += 1;
     }
-    let majority_bucket_size = *bucket_sizes.iter().max_by_key(|(_, &num)| num).unwrap().0;
+    let majority_bucket_size = *bucket_sizes.iter().max_by_key(|&(_, num)| num).unwrap().0;
 
-    let majority_devices = fs_info
+    let mut majority_devices = fs_info
         .device_infos
         .iter()
         .filter(|(_, dev_info)| dev_info.bucket_size == majority_bucket_size)
@@ -87,31 +133,48 @@ fn try_alloc_ec(
         "stripe width > 16 not yet accounted for"
     );
 
-    if majority_devices
+    majority_devices.sort();
+
+    let any_dev_not_enough_capacity = majority_devices
         .iter()
-        .any(|dev| *remaining_dev_capacities.get(*dev).unwrap() < majority_bucket_size)
-    {
+        .any(|dev| *remaining_dev_capacities.get(*dev).unwrap() < majority_bucket_size);
+    let reserve_reached = (remaining_dev_capacities.values().copied().sum::<u64>()
+        - majority_devices.len() as u64 * majority_bucket_size
+        < global_reserve);
+    if any_dev_not_enough_capacity || reserve_reached {
         return None;
     }
 
     let num_data_stripes = majority_devices.len() as u64 - (fs_info.replicas - 1) as u64;
-    for dev in majority_devices {
-        *remaining_dev_capacities.get_mut(dev).unwrap() -= majority_bucket_size;
+    for dev in &majority_devices {
+        *remaining_dev_capacities.get_mut(dev.clone()).unwrap() -= majority_bucket_size;
     }
+
+    *debug_allocs
+        .entry(majority_devices.into_iter().cloned().collect())
+        .or_default() += majority_bucket_size;
 
     Some(majority_bucket_size * num_data_stripes)
 }
 
-fn try_alloc(fs_info: &FsInfo, remaining_dev_capacities: &mut HashMap<String, u64>) -> Option<u64> {
+fn try_alloc(
+    fs_info: &FsInfo,
+    remaining_dev_capacities: &mut HashMap<String, u64>,
+    global_reserve: u64,
+    debug_allocs: &mut HashMap<Vec<String>, u64>,
+) -> Option<u64> {
     let chosen_devices = {
         let mut vec = remaining_dev_capacities.iter().collect::<Vec<_>>();
-        vec.sort_by_key(|(_, &remaining_capacity)| remaining_capacity);
+        vec.sort_by_key(|&(_, remaining_capacity)| remaining_capacity);
         vec.reverse();
 
-        vec.into_iter()
+        let mut out = vec
+            .into_iter()
             .take(fs_info.replicas as usize)
             .map(|(dev, _)| dev.clone())
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        out.sort();
+        out
     };
 
     let min_bucket_size = chosen_devices
@@ -120,17 +183,28 @@ fn try_alloc(fs_info: &FsInfo, remaining_dev_capacities: &mut HashMap<String, u6
         .min()
         .unwrap();
 
-    for dev in chosen_devices {
-        let remaining_capacity = remaining_dev_capacities.get_mut(&dev).unwrap();
-        *remaining_capacity = remaining_capacity.checked_sub(min_bucket_size)?;
+    let any_dev_not_enough_capacity = chosen_devices
+        .iter()
+        .any(|dev| *remaining_dev_capacities.get(dev).unwrap() < min_bucket_size);
+    let reserve_reached = (remaining_dev_capacities.values().copied().sum::<u64>()
+        - chosen_devices.len() as u64 * min_bucket_size
+        < global_reserve);
+    if any_dev_not_enough_capacity || reserve_reached {
+        return None;
     }
+
+    for dev in &chosen_devices {
+        *remaining_dev_capacities.get_mut(dev).unwrap() -= min_bucket_size;
+    }
+
+    *debug_allocs.entry(chosen_devices).or_default() += min_bucket_size;
 
     Some(min_bucket_size)
 }
 
 #[cfg(test)]
 mod test {
-    use crate::{alloc::max_data, DeviceInfo, FsInfo};
+    use crate::{DeviceInfo, FsInfo, alloc::max_data, human_size_to_bytes};
 
     #[test]
     fn trivial_capacity() {
@@ -156,5 +230,37 @@ mod test {
             (940 * 1024u64.pow(2)..950 * 1024u64.pow(2)).contains(&max_data),
             "{max_data}"
         );
+    }
+
+    fn dev(name: &str, size: &str, fs_size: &str, bucket_size: &str) -> (String, DeviceInfo) {
+        (
+            name.to_string(),
+            DeviceInfo {
+                size: human_size_to_bytes(size),
+                fs_size: human_size_to_bytes(fs_size),
+                bucket_size: human_size_to_bytes(bucket_size),
+            },
+        )
+    }
+
+    #[test]
+    fn remove_me_debug() {
+        let fs_info = FsInfo {
+            device_infos: vec![
+                dev("vdb", "3G", "2.77G", "1M"),
+                dev("vdc", "2G", "1.79G", "1M"),
+                dev("vdd", "1G", "280M", "512k"),
+                dev("vde", "1G", "427", "512k"),
+            ]
+            .into_iter()
+            .collect(),
+            ec: false,
+            replicas: 3,
+            btree_node_size: human_size_to_bytes("256k"),
+            gc_reserve_percent: 8,
+        };
+
+        let max_data = max_data(&fs_info);
+        panic!("{}", crate::bytes_to_human_size(max_data));
     }
 }
