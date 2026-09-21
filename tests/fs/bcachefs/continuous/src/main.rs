@@ -13,6 +13,8 @@ use std::{
     io::BufWriter,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    thread::sleep,
+    time::Duration,
 };
 
 use clap::Parser;
@@ -315,7 +317,7 @@ fn run_operations(cli: &Cli, fs_info: FsInfo, rng: &mut SmallRng) {
             *device_fs_sizes.get_mut(device).unwrap() = target_size;
         }
 
-        wait_for_reconcile(&cli.mountpoint);
+        wait_for_reconcile(&cli.mountpoint, min_bucket_size, rng);
     }
 }
 
@@ -346,10 +348,7 @@ fn make_num_files(
             for num in next_num..(next_num + diff) {
                 let file_path = file_path(num);
 
-                let mut data = vec![0u8; file_size];
-                rng.fill_bytes(&mut data);
-
-                fs::write(file_path, data).unwrap();
+                write_random(&file_path, file_size, rng);
 
                 files.push(num);
             }
@@ -369,22 +368,37 @@ fn make_num_files(
             }
         }
     }
-    wait_for_reconcile(mountpoint);
+    wait_for_reconcile(mountpoint, file_size, rng);
+}
+
+fn write_random(path: &Path, amount: usize, rng: &mut SmallRng) {
+    let mut data = vec![0u8; amount];
+    rng.fill_bytes(&mut data);
+
+    fs::write(path, data).unwrap();
 }
 
 /// wait for reconcile to finish
-fn wait_for_reconcile(mountpoint: &Path) {
-    // TODO: automatically trigger reconcile by writing I/O, if it would otherwise be waiting for it
-    assert!(Command::new("bcachefs")
+fn wait_for_reconcile(mountpoint: &Path, file_size: usize, rng: &mut SmallRng) {
+    let mut wait = Command::new("bcachefs")
         .args(["reconcile", "wait"])
         .arg(mountpoint)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .unwrap()
-        .wait()
-        .unwrap()
-        .success());
+        .unwrap();
+
+    // at least 30s
+    for _ in 0..600 {
+        sleep(Duration::from_millis(50));
+        if let Some(status) = wait.try_wait().unwrap() {
+            assert!(status.success());
+            return;
+        } else {
+            write_random(&mountpoint.join("reconcile-random"), file_size * 10, rng);
+        }
+    }
+    panic!("timeout waiting for reconcile");
 }
 
 fn fsck(cli: &Cli) {
