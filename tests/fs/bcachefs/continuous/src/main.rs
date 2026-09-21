@@ -248,13 +248,19 @@ fn run_operations(cli: &Cli, mut fs_info: FsInfo, rng: &mut SmallRng) {
 
         let (expected_outcome, reason) =
             if target_size < 512 * fs_info.device_infos[device].bucket_size {
-                (false, "less than reserved space")
+                (false, "less than reserved space".into())
             } else if num_files * min_bucket_size > max_data {
-                (false, "not enough space for data")
+                (
+                    false,
+                    format!(
+                        "not enough space for data (oracle max: {})",
+                        bytes_to_human_size(max_data)
+                    ),
+                )
             } else if target_size > device_size {
-                (false, "bigger than device size")
+                (false, "bigger than device size".into())
             } else {
-                (true, "no reason to fail")
+                (true, "no reason to fail".into())
             };
 
         println!(
@@ -288,7 +294,6 @@ fn run_operations(cli: &Cli, mut fs_info: FsInfo, rng: &mut SmallRng) {
                 }
             );
         }
-
         if result.status.success() {
             fs_info = target_fs_info;
         }
