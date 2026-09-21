@@ -9,8 +9,7 @@
 
 use std::{
     collections::HashMap,
-    fs::{self, remove_file, File},
-    io::BufWriter,
+    fs::{self, remove_file},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread::sleep,
@@ -18,11 +17,11 @@ use std::{
 };
 
 use clap::Parser;
-use rand::{
-    rngs::{SmallRng, StdRng},
-    seq::{index::sample, SliceRandom},
-    thread_rng, Rng, RngCore, SeedableRng,
-};
+use rand::{rngs::SmallRng, seq::SliceRandom, thread_rng, Rng, RngCore, SeedableRng};
+
+use crate::alloc::max_data;
+
+mod alloc;
 
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None)]
@@ -62,19 +61,22 @@ fn main() {
     unmount_fs(&cli);
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct FsInfo {
     device_infos: HashMap<String, DeviceInfo>,
     ec: bool,
-    replicas: usize,
+    replicas: u8,
+    btree_node_size: u64,
+    gc_reserve_percent: u8,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct DeviceInfo {
     /// Size of the device in bytes.
-    size: usize,
+    size: u64,
+    fs_size: u64,
     /// Bucket size of the device in bytes.
-    bucket_size: usize,
+    bucket_size: u64,
 }
 
 fn make_fs(cli: &Cli, rng: &mut SmallRng) -> FsInfo {
@@ -85,7 +87,10 @@ fn make_fs(cli: &Cli, rng: &mut SmallRng) -> FsInfo {
         (cli.devices.len() - 1).min(3) // fault tolerance of ec replicas = normal replicas + 1
     } else {
         cli.devices.len()
-    };
+    }
+    .try_into()
+    .unwrap();
+
     let replicas = rng.gen_range(1..=max_replicas);
     println!("replicas = {replicas}");
 
@@ -110,11 +115,26 @@ fn make_fs(cli: &Cli, rng: &mut SmallRng) -> FsInfo {
         panic!("{output:?}");
     }
 
+    let format_output = String::from_utf8(output.stdout).unwrap();
+    let btree_node_size = format_output
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("btree_node_size:"))
+        .map(human_size_to_bytes)
+        .unwrap();
+    let gc_reserve_percent = format_output
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("gc_reserve_percent:"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
     FsInfo {
         ec,
         replicas,
-        device_infos: String::from_utf8(output.stdout)
-            .unwrap()
+        btree_node_size,
+        gc_reserve_percent,
+        device_infos: format_output
             .split("\nDevice ")
             .skip(2)
             .map(|str| {
@@ -130,13 +150,20 @@ fn make_fs(cli: &Cli, rng: &mut SmallRng) -> FsInfo {
                         _ => {}
                     }
                 });
-                (device.to_string(), DeviceInfo { size, bucket_size })
+                (
+                    device.to_string(),
+                    DeviceInfo {
+                        size,
+                        fs_size: size,
+                        bucket_size,
+                    },
+                )
             })
             .collect(),
     }
 }
 
-fn human_size_to_bytes(size: &str) -> usize {
+fn human_size_to_bytes(size: &str) -> u64 {
     let size = size.trim();
     let (factor, trim) = match size.chars().last().unwrap() {
         'k' => (1024., true),
@@ -148,10 +175,10 @@ fn human_size_to_bytes(size: &str) -> usize {
     (size[..size.len() - if trim { 1 } else { 0 }]
         .parse::<f64>()
         .unwrap()
-        * factor) as usize
+        * factor) as u64
 }
 
-fn bytes_to_human_size(size: usize) -> String {
+fn bytes_to_human_size(size: u64) -> String {
     let mut size = size as f64;
     let mut unit = 'B';
     for u in ['k', 'M', 'G', 'T'] {
@@ -180,88 +207,37 @@ fn mount_fs(cli: &Cli) {
     assert!(command.spawn().unwrap().wait().unwrap().success());
 }
 
-fn run_operations(cli: &Cli, fs_info: FsInfo, rng: &mut SmallRng) {
-    let FsInfo {
-        device_infos,
-        replicas,
-        ec,
-    } = fs_info;
-
-    let min_bucket_size = device_infos
+fn run_operations(cli: &Cli, mut fs_info: FsInfo, rng: &mut SmallRng) {
+    let min_bucket_size = fs_info
+        .device_infos
         .values()
         .map(|info| info.bucket_size)
         .min()
         .unwrap();
-
-    let mut device_fs_sizes = device_infos
-        .iter()
-        .map(|(device, info)| (device.clone(), info.size))
-        .collect::<HashMap<_, _>>();
 
     let mut files = Vec::new();
 
     let mut num_files = 0; // will be overwritten in first iteration
     for round in 0..cli.operations {
         let device = &cli.devices[rng.gen_range(0..cli.devices.len())];
-        let device_size = device_infos[device].size;
+        let device_size = fs_info.device_infos[device].size;
 
-        let target_size = rng.gen_range(0..((1.08 * device_size as f64) as usize)); // TODO: actually use buckets here as that is the atomic space unit used
-        let target_device_fs_sizes = device_fs_sizes
-            .iter()
-            .map(|(map_device, size)| {
-                (
-                    map_device.clone(),
-                    if map_device == { device } {
-                        target_size
-                    } else {
-                        *size
-                    },
-                )
-            })
-            .collect::<HashMap<_, _>>();
+        let target_size = rng.gen_range(0..((1.08 * device_size as f64) as u64)); // TODO: actually use buckets here as that is the atomic space unit used
 
-        let max_data = {
-            let mut sorted_device_fs_sizes =
-                target_device_fs_sizes.values().cloned().collect::<Vec<_>>();
-            sorted_device_fs_sizes.sort();
+        let mut target_fs_info = fs_info.clone();
+        target_fs_info.device_infos.get_mut(device).unwrap().fs_size = target_size;
 
-            let (replicas, overhead) = if ec {
-                (
-                    sorted_device_fs_sizes.len(), // full-width stripes
-                    // overhead relative to full redundancy
-                    {
-                        let n = sorted_device_fs_sizes.len() as f64;
-                        let p = replicas as f64;
-                        p * (n - p + 1.) / n
-                    },
-                )
-            } else {
-                (replicas, 1.)
-            };
-
-            ((0..replicas)
-                .map(|excluded| {
-                    (0..sorted_device_fs_sizes.len() - excluded)
-                        .map(|i| sorted_device_fs_sizes[i])
-                        .sum::<usize>()
-                        / (replicas - excluded)
-                })
-                .min()
-                .unwrap() as f64
-                * overhead) as usize
-        };
+        let max_data = max_data(&target_fs_info);
 
         // expensive operation
         if round % 10 == 0 {
             let max_num_files = (0.92 // don't over-fill fs so we don't run into any nondeterministic resizes
-                * max_data as f64) as usize
-                / (min_bucket_size * replicas);
+                * max_data as f64) as u64
+                / min_bucket_size;
 
             num_files = rng.gen_range(0..max_num_files);
             make_num_files(num_files, min_bucket_size, &cli.mountpoint, &mut files, rng);
         };
-
-        let device_reserved_space = 512 * device_infos[device].bucket_size;
 
         let usage = || {
             let mut command = Command::new("bcachefs");
@@ -270,16 +246,16 @@ fn run_operations(cli: &Cli, fs_info: FsInfo, rng: &mut SmallRng) {
             String::from_utf8(command.output().unwrap().stdout).unwrap()
         };
 
-        let (expected_outcome, reason) = if target_size < device_reserved_space {
-            (false, "less than reserved space")
-        // maybe also add reserved space?
-        } else if num_files * min_bucket_size > max_data {
-            (false, "not enough space for data")
-        } else if target_size > device_size {
-            (false, "bigger than device size")
-        } else {
-            (true, "no reason to fail")
-        };
+        let (expected_outcome, reason) =
+            if target_size < 512 * fs_info.device_infos[device].bucket_size {
+                (false, "less than reserved space")
+            } else if num_files * min_bucket_size > max_data {
+                (false, "not enough space for data")
+            } else if target_size > device_size {
+                (false, "bigger than device size")
+            } else {
+                (true, "no reason to fail")
+            };
 
         println!(
             "{device} -> {} ({})",
@@ -314,7 +290,7 @@ fn run_operations(cli: &Cli, fs_info: FsInfo, rng: &mut SmallRng) {
         }
 
         if result.status.success() {
-            *device_fs_sizes.get_mut(device).unwrap() = target_size;
+            fs_info = target_fs_info;
         }
 
         wait_for_reconcile(&cli.mountpoint, min_bucket_size, rng);
@@ -322,22 +298,22 @@ fn run_operations(cli: &Cli, fs_info: FsInfo, rng: &mut SmallRng) {
 }
 
 fn make_num_files(
-    num_files: usize,
-    file_size: usize,
+    num_files: u64,
+    file_size: u64,
     mountpoint: &Path,
-    files: &mut Vec<usize>,
+    files: &mut Vec<u64>,
     rng: &mut SmallRng,
 ) {
     use std::cmp::Ordering::*;
 
-    let file_path = |num: usize| {
+    let file_path = |num: u64| {
         let mut path = mountpoint.to_path_buf();
         path.push(num.to_string());
         path
     };
-    match files.len().cmp(&num_files) {
+    match (files.len() as u64).cmp(&num_files) {
         Less => {
-            let diff = num_files - files.len();
+            let diff = num_files - files.len() as u64;
             println!(
                 "Add {} - total: {}",
                 bytes_to_human_size(diff * file_size),
@@ -355,7 +331,7 @@ fn make_num_files(
         }
         Equal => {}
         Greater => {
-            let diff = files.len() - num_files;
+            let diff = files.len() as u64 - num_files;
             println!(
                 "Remove {} - total: {}",
                 bytes_to_human_size(diff * file_size),
@@ -363,7 +339,7 @@ fn make_num_files(
             );
 
             files.shuffle(rng);
-            for file in files.drain(0..diff) {
+            for file in files.drain(0..diff as usize) {
                 remove_file(file_path(file)).unwrap();
             }
         }
@@ -371,15 +347,15 @@ fn make_num_files(
     wait_for_reconcile(mountpoint, file_size, rng);
 }
 
-fn write_random(path: &Path, amount: usize, rng: &mut SmallRng) {
-    let mut data = vec![0u8; amount];
+fn write_random(path: &Path, amount: u64, rng: &mut SmallRng) {
+    let mut data = vec![0u8; amount as usize];
     rng.fill_bytes(&mut data);
 
     fs::write(path, data).unwrap();
 }
 
 /// wait for reconcile to finish
-fn wait_for_reconcile(mountpoint: &Path, file_size: usize, rng: &mut SmallRng) {
+fn wait_for_reconcile(mountpoint: &Path, file_size: u64, rng: &mut SmallRng) {
     let mut wait = Command::new("bcachefs")
         .args(["reconcile", "wait"])
         .arg(mountpoint)
