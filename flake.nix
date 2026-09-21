@@ -10,21 +10,33 @@
     src.flake = false;
     buildRoot.url = "path:dummy-kernel-build";
     buildRoot.flake = false;
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs = { self, utils, src,
               buildRoot,
-              nixpkgs, ... }:
+              nixpkgs, rust-overlay, ... }:
 
     utils.lib.eachDefaultSystem (system:
       let
-        pkgs = nixpkgs.legacyPackages.${system};
+        pkgs = import nixpkgs {
+          inherit system;
+          overlays = [ (import rust-overlay) ];
+        };
+
 
         ## TODO plumb kernel version automatically in to builds.
         preBuiltKernel = pkgs.callPackage ./kernel_install.nix {
                             inherit src buildRoot;
                           };
         srcBuildKernel =  pkgs.buildLinux { inherit src; };
+
+	rustToolchain = pkgs.rust-bin.stable."1.85.0".default.override {
+          extensions = [ "rust-src" ];
+        };
       in {
         packages = {
           inherit preBuiltKernel srcBuildKernel;
@@ -50,6 +62,7 @@
             virtiofsd
             rust-bindgen
             openssl
+            rustToolchain
           ];
         };
     });
