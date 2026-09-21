@@ -34,7 +34,7 @@
                           };
         srcBuildKernel =  pkgs.buildLinux { inherit src; };
 
-	rustToolchain = pkgs.rust-bin.stable."1.85.0".default.override {
+	rustToolchain = pkgs.rust-bin.stable."1.95.0".default.override {
           extensions = [ "rust-src" ];
         };
       in {

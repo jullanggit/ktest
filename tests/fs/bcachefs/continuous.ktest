@@ -45,7 +45,7 @@ test_four_devices()
     run_continuous_test 4
 }
 
-_test_wait() {
+test_wait() {
     sleep 1d
 }
 
