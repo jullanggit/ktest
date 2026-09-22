@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 
-use crate::{bytes_to_human_size, FsInfo};
+use crate::FsInfo;
 
 pub fn max_data(fs_info: &FsInfo) -> u64 {
     let mut total_data = 0;
 
     let (mut per_device_reserved, mut raw_capacity) = (0, 0);
-    let mut dev_free_spaces = fs_info
+    let mut remaining_dev_capacities = fs_info
         .device_infos
         .iter()
         .map(|(dev, info)| {
@@ -39,26 +39,16 @@ pub fn max_data(fs_info: &FsInfo) -> u64 {
         .collect::<HashMap<_, _>>();
 
     let mut ec_failed = false;
-    let mut replicas = fs_info.replicas;
     loop {
         let allocated = if fs_info.ec && !ec_failed {
-            if let Some(allocated) = try_alloc_ec(fs_info, &mut dev_free_spaces) {
+            if let Some(allocated) = try_alloc_ec(fs_info, &mut remaining_dev_capacities) {
                 Some(allocated)
             } else {
                 ec_failed = true;
                 continue;
             }
         } else {
-            if let Some(allocated) = try_alloc(fs_info, replicas, &mut dev_free_spaces) {
-                Some(allocated)
-            } else {
-                replicas -= 1;
-                if replicas > 0 {
-                    continue;
-                } else {
-                    None
-                }
-            }
+            try_alloc(fs_info, &mut remaining_dev_capacities)
         };
 
         if let Some(allocated) = allocated {
@@ -74,7 +64,10 @@ pub fn max_data(fs_info: &FsInfo) -> u64 {
     total_data.saturating_sub(excess_reserve)
 }
 
-fn try_alloc_ec(fs_info: &FsInfo, dev_free_spaces: &mut HashMap<String, u64>) -> Option<u64> {
+fn try_alloc_ec(
+    fs_info: &FsInfo,
+    remaining_dev_capacities: &mut HashMap<String, u64>,
+) -> Option<u64> {
     assert!(fs_info.ec);
 
     let mut bucket_sizes = HashMap::<_, u8>::new();
@@ -96,31 +89,27 @@ fn try_alloc_ec(fs_info: &FsInfo, dev_free_spaces: &mut HashMap<String, u64>) ->
 
     if majority_devices
         .iter()
-        .any(|dev| *dev_free_spaces.get(*dev).unwrap() < majority_bucket_size)
+        .any(|dev| *remaining_dev_capacities.get(*dev).unwrap() < majority_bucket_size)
     {
         return None;
     }
 
     let num_data_stripes = majority_devices.len() as u64 - (fs_info.replicas - 1) as u64;
     for dev in majority_devices {
-        *dev_free_spaces.get_mut(dev).unwrap() -= majority_bucket_size;
+        *remaining_dev_capacities.get_mut(dev).unwrap() -= majority_bucket_size;
     }
 
     Some(majority_bucket_size * num_data_stripes)
 }
 
-fn try_alloc(
-    fs_info: &FsInfo,
-    replicas: u8,
-    dev_free_spaces: &mut HashMap<String, u64>,
-) -> Option<u64> {
+fn try_alloc(fs_info: &FsInfo, remaining_dev_capacities: &mut HashMap<String, u64>) -> Option<u64> {
     let chosen_devices = {
-        let mut vec = dev_free_spaces.iter().collect::<Vec<_>>();
+        let mut vec = remaining_dev_capacities.iter().collect::<Vec<_>>();
         vec.sort_by_key(|(_, &remaining_capacity)| remaining_capacity);
         vec.reverse();
 
         vec.into_iter()
-            .take(replicas as usize)
+            .take(fs_info.replicas as usize)
             .map(|(dev, _)| dev.clone())
             .collect::<Vec<_>>()
     };
@@ -131,17 +120,12 @@ fn try_alloc(
         .min()
         .unwrap();
 
-    if chosen_devices
-        .iter()
-        .any(|dev| *dev_free_spaces.get(dev).unwrap() < min_bucket_size)
-    {
-        None
-    } else {
-        for dev in chosen_devices {
-            *dev_free_spaces.get_mut(&dev).unwrap() -= min_bucket_size;
-        }
-        Some(min_bucket_size)
+    for dev in chosen_devices {
+        let remaining_capacity = remaining_dev_capacities.get_mut(&dev).unwrap();
+        *remaining_capacity = remaining_capacity.checked_sub(min_bucket_size)?;
     }
+
+    Some(min_bucket_size)
 }
 
 #[cfg(test)]
