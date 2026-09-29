@@ -4,13 +4,19 @@
 ///     - journal
 ///     - sb
 ///     - fragmentation
-///
+/// - find out why it goes into degraded sometimes
+///     - maybe because of inaccurate oracle, maybe bug?
 use std::collections::{HashMap, HashSet};
 
 use log::debug;
 
 use crate::{FsInfo, bytes_to_human_size, human_size_to_bytes};
 
+/// Table of Predicted vs. Real, w/ shrink (so not from scratch -> suboptimal)
+/// 2.84G vs 2.54G (ec=false, replicas=2)
+/// 2.45G vs 2.38G (ec=false, replicas=1)
+/// 1.75G vs 1.44G (ec=false, replicas=2)
+/// 271M  vs 184M (ec=false, replicas=4)
 pub fn max_data(fs_info: &FsInfo) -> u64 {
     let mut total_data = 0;
 
@@ -50,7 +56,7 @@ pub fn max_data(fs_info: &FsInfo) -> u64 {
     let gc_reserve = raw_capacity * fs_info.gc_reserve_percent as u64 / 100;
     let excess_reserve = gc_reserve.saturating_sub(per_device_reserved);
 
-    debug!(
+    println!(
         "remaining dev capacities: {:?}\ngc_reserve={} excess_reserve={}",
         &remaining_dev_capacities
             .iter()
@@ -92,7 +98,7 @@ pub fn max_data(fs_info: &FsInfo) -> u64 {
         }
     }
 
-    debug!(
+    println!(
         "remaining dev capacities: {:?}\nallocs: {:?}\ntotal_data={}",
         &remaining_dev_capacities
             .iter()
@@ -186,8 +192,11 @@ fn try_alloc(
     let any_dev_not_enough_capacity = chosen_devices
         .iter()
         .any(|dev| *remaining_dev_capacities.get(dev).unwrap() < min_bucket_size);
-    let reserve_reached = (remaining_dev_capacities.values().copied().sum::<u64>()
-        - chosen_devices.len() as u64 * min_bucket_size
+    let reserve_reached = (remaining_dev_capacities
+        .values()
+        .copied()
+        .sum::<u64>()
+        .saturating_sub(chosen_devices.len() as u64 * min_bucket_size)
         < global_reserve);
     if any_dev_not_enough_capacity || reserve_reached {
         return None;
@@ -247,15 +256,15 @@ mod test {
     fn remove_me_debug() {
         let fs_info = FsInfo {
             device_infos: vec![
-                dev("vdb", "3G", "2.77G", "1M"),
-                dev("vdc", "2G", "1.79G", "1M"),
-                dev("vdd", "1G", "280M", "512k"),
-                dev("vde", "1G", "427", "512k"),
+                dev("vdb", "3G", "714M", "1M"),
+                dev("vdc", "2G", "746M", "1M"),
+                dev("vdd", "1G", "311M", "512k"),
+                dev("vde", "1G", "369M", "512k"),
             ]
             .into_iter()
             .collect(),
             ec: false,
-            replicas: 3,
+            replicas: 4,
             btree_node_size: human_size_to_bytes("256k"),
             gc_reserve_percent: 8,
         };
