@@ -269,7 +269,11 @@ fn run_operations(cli: &Cli, mut fs_info: FsInfo, rng: &mut SmallRng) {
                 * max_data as f64) as u64
                 / min_bucket_size;
 
-            num_files = rng.gen_range(0..max_num_files);
+            num_files = if max_num_files == 0 {
+                0
+            } else {
+                rng.gen_range(0..max_num_files)
+            };
             make_num_files(num_files, min_bucket_size, &cli.mountpoint, &mut files, rng);
         };
 
