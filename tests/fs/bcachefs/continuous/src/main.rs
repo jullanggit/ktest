@@ -9,15 +9,17 @@
 
 use std::{
     collections::HashMap,
+    fmt::Display,
     fs::{self, remove_file},
     path::{Path, PathBuf},
     println,
     process::{Command, Stdio},
     thread::sleep,
     time::Duration,
+    write,
 };
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use log::log_enabled;
 use rand::{Rng, RngCore, SeedableRng, rngs::SmallRng, seq::SliceRandom, thread_rng};
 
@@ -47,6 +49,30 @@ struct Cli {
     /// Deterministic seed for operation scheduling.
     #[arg(long)]
     seed: Option<u64>,
+
+    /// Enable erasure coding
+    #[arg(long, default_value_t = ErasureCoding::Random)]
+    ec: ErasureCoding,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ErasureCoding {
+    True,
+    False,
+    Random,
+}
+impl Display for ErasureCoding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}",
+            match self {
+                ErasureCoding::True => "true",
+                ErasureCoding::False => "false",
+                ErasureCoding::Random => "random",
+            }
+        )
+    }
 }
 
 fn main() {
@@ -84,7 +110,11 @@ struct DeviceInfo {
 }
 
 fn make_fs(cli: &Cli, rng: &mut SmallRng) -> FsInfo {
-    let ec: bool = rng.r#gen();
+    let ec: bool = match cli.ec {
+        ErasureCoding::True => true,
+        ErasureCoding::False => false,
+        ErasureCoding::Random => rng.r#gen(),
+    };
     println!("ec = {ec}");
 
     let max_replicas = if ec {
