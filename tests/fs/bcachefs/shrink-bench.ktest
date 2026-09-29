@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+
+. $(dirname $(readlink -e ${BASH_SOURCE[0]}))/bcachefs-test-libs.sh
+
+require-kernel-config BCACHEFS_TESTS
+require-kernel-config BCACHEFS_QUOTA
+
+require-kernel-config MD
+require-kernel-config BLK_DEV_DM
+require-kernel-config DM_FLAKEY
+
+config-scratch-devs 4G
+config-scratch-devs 4G
+# config-scratch-devs 2G
+# config-scratch-devs 1G
+
+mount_mnt()
+{
+    mount -t bcachefs "$(join_by : "$@")" /mnt
+}
+
+_shrink_amount()
+{
+    local move=$1 # in MB
+    local devs=("${ktest_scratch_dev[0]}" "${ktest_scratch_dev[1]}") # the two 4G devices
+
+    run_quiet "" bcachefs format -f		\
+    --bucket_size=512k \
+	"${devs[0]}"
+
+    mount_mnt "${devs[0]}"
+
+    dd if=/dev/urandom of=/mnt/foo bs=1M count=$((move)) oflag=direct || true
+
+    bcachefs fs usage -h /mnt
+
+    bcachefs device add -f /mnt "${devs[1]}" || true
+
+	time bcachefs device resize --shrink "${devs[0]}" 256M
+
+    bcachefs fs usage -h /mnt
+
+    umount /mnt
+}
+
+
+_test_different_shrinks()
+{
+    for i in {1..7}; do
+        for j in {1..5}; do
+            _shrink_amount $((500 * $i))
+        done
+    done
+}
+
+test_wait()
+{
+    sleep 10000
+}
+
+main "$@"
