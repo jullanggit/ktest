@@ -9,10 +9,9 @@ require-kernel-config MD
 require-kernel-config BLK_DEV_DM
 require-kernel-config DM_FLAKEY
 
-config-scratch-devs 4G
-config-scratch-devs 4G
-# config-scratch-devs 2G
-# config-scratch-devs 1G
+config-scratch-devs 3G
+config-scratch-devs 3G
+config-scratch-devs 6G
 
 mount_mnt()
 {
