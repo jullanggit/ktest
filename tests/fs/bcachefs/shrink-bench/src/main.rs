@@ -53,14 +53,13 @@ fn main() {
         .collect::<Vec<_>>();
     devs.sort_unstable_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
 
-    data_movement(&devs, &out_path);
+    data_movement_single_dev(&devs, &out_path);
+    data_movement_two_dev_nonuniform(&devs, &out_path);
 }
 
-fn data_movement(devs: &[Dev], out_path: &str) {
+fn data_movement_single_dev(devs: &[Dev], out_path: &str) {
     let biggest_dev_pair = [&devs[0], &devs[1]];
-    let smaller_size = biggest_dev_pair[0]
-        .size_bytes
-        .min(biggest_dev_pair[1].size_bytes);
+    let smaller_size = biggest_dev_pair[1].size_bytes;
 
     const STEPS: u64 = 10;
     const ITERS: usize = 5;
@@ -111,6 +110,96 @@ fn data_movement(devs: &[Dev], out_path: &str) {
             let duration = start.elapsed();
 
             let usage = device_usage(&biggest_dev_pair[1].path, secondary_mount);
+
+            // unmount
+            unmount(primary_mount);
+            if mode == "mv" {
+                unmount(secondary_mount);
+            }
+
+            let str = format!("{mode},{usage},{}\n", duration.as_millis());
+            print!("{str}");
+            csv.push_str(&str);
+        };
+        shared("mv");
+        shared("evacuate");
+        shared("shrink");
+    }
+
+    fs::write(format!("{out_path}/data-movement-single-dev.csv"), csv).unwrap();
+}
+
+/// Benchmarks data movement on a two-device setup with increasing varying amounts of data:
+/// First dev a gets filled to half, then both dev a and b get filled equally until dev a is full, then dev b gets filled
+fn data_movement_two_dev_nonuniform(devs: &[Dev], out_path: &str) {
+    let [target_dev, secondary_dev, shrink_dev] = [&devs[0], &devs[1], &devs[2]];
+    let ssize = shrink_dev.size_bytes;
+    assert!(target_dev.size_bytes >= ssize * 2);
+
+    const STEPS: u64 = 10;
+    const ITERS: usize = 5;
+    let mut execs = (0..STEPS)
+        .map(|i| (shrink_dev.size_bytes - human_size_to_bytes("500M")) * i / (STEPS - 1)) // subtract from max size to avoid overfilling the fs
+        .flat_map(|size| iter::repeat_n(size, ITERS))
+        .collect::<Vec<_>>();
+    execs.shuffle(&mut rng()); // try to spread external system load evenly across all sizes
+
+    let block_size = human_size_to_bytes("512k");
+    let mut csv = "mode,moved_bytes,duration_ms\n".to_string();
+    for data_written in execs.into_iter() {
+        let mut shared = |mode: &str| {
+            let primary_mount = if mode == "mv" { "/mnt/a" } else { "/mnt" };
+            let secondary_mount = if mode == "mv" { "/mnt/b" } else { "/mnt" };
+
+            // fmt & mount device a & b
+            format_and_mount_bcachefs(
+                &[
+                    (&shrink_dev.path, Some(shrink_dev.size_bytes)),
+                    (&secondary_dev.path, Some(shrink_dev.size_bytes)),
+                ],
+                block_size,
+                primary_mount,
+            );
+
+            // write data
+            let secondary_data = if data_written <= ssize / 2 {
+                data_written
+            } else if data_written <= ssize * 3 / 2 {
+                ssize / 2 + (data_written - ssize / 2) / 2
+            } else {
+                ssize
+            };
+            let primary_data = data_written - secondary_data;
+
+            set_fg_target(&shrink_dev.path, Some(&secondary_dev.path));
+            write_data(secondary_data, &format!("{primary_mount}/foo"));
+
+            set_fg_target(&shrink_dev.path, Some(&shrink_dev.path));
+            write_data(primary_data, &format!("{primary_mount}/bar"));
+
+            set_fg_target(&shrink_dev.path, None);
+
+            // add device c
+            if mode == "mv" {
+                format_and_mount_bcachefs(&[(&target_dev.path, None)], block_size, "/mnt/b");
+            } else {
+                add_device(&target_dev.path, block_size)
+            };
+
+            let start = Instant::now();
+            match mode {
+                "shrink" => shrink_device(&shrink_dev.path, shrink_dev.size_bytes / 2),
+                "evacuate" => evacuate_device(&shrink_dev.path),
+                "mv" => {
+                    let mut mv = Command::new("mv");
+                    mv.arg("/mnt/a/*").arg("/mnt/b");
+                    run_silent(&mut mv).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let duration = start.elapsed();
+
+            let usage = device_usage(&target_dev.path, secondary_mount);
 
             // unmount
             unmount(primary_mount);
@@ -186,6 +275,18 @@ fn add_device(path: &Path, bucket_size: u64) {
             "{output:#?}"
         )
     };
+}
+
+fn set_fg_target(fs_dev: &Path, dev: Option<&Path>) {
+    let mut command = Command::new("bcachefs");
+    command.args([
+        "set-fs-option".into(),
+        "--foreground_target".into(),
+        dev.map_or(String::from("none"), path_to_string),
+        path_to_string(fs_dev),
+    ]);
+
+    run_silent(&mut command).unwrap();
 }
 
 fn shrink_device(path: &Path, new_size: u64) {
