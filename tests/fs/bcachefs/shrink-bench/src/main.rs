@@ -24,11 +24,13 @@
 
 use std::{
     env::args,
-    fs::{self, create_dir, create_dir_all},
+    fs::{self, File, create_dir, create_dir_all},
+    io::{self, BufWriter, Read, Write},
     iter,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     str::FromStr,
+    thread::sleep,
     time::{Duration, Instant},
 };
 
@@ -53,7 +55,7 @@ fn main() {
         .collect::<Vec<_>>();
     devs.sort_unstable_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
 
-    data_movement_single_dev(&devs, &out_path);
+    // data_movement_single_dev(&devs, &out_path);
     data_movement_two_dev_nonuniform(&devs, &out_path);
 }
 
@@ -69,6 +71,9 @@ fn data_movement_single_dev(devs: &[Dev], out_path: &str) {
         .collect::<Vec<_>>();
     execs.shuffle(&mut rng()); // try to spread external system load evenly across all sizes
 
+    let prepared_data = format!("{out_path}/data");
+    prepare_data(&prepared_data, smaller_size);
+
     let block_size = human_size_to_bytes("512k");
     let mut csv = "mode,moved_bytes,duration_ms\n".to_string();
     for data_written in execs.into_iter() {
@@ -83,7 +88,12 @@ fn data_movement_single_dev(devs: &[Dev], out_path: &str) {
                 primary_mount,
             );
 
-            write_data(data_written, &format!("{primary_mount}/foo"));
+            write_data(
+                data_written,
+                &prepared_data,
+                &format!("{primary_mount}/foo"),
+                None,
+            );
 
             // add device b
             if mode == "mv" {
@@ -133,19 +143,22 @@ fn data_movement_single_dev(devs: &[Dev], out_path: &str) {
 /// First dev a gets filled to half, then both dev a and b get filled equally until dev a is full, then dev b gets filled
 fn data_movement_two_dev_nonuniform(devs: &[Dev], out_path: &str) {
     let [target_dev, secondary_dev, shrink_dev] = [&devs[0], &devs[1], &devs[2]];
-    let ssize = shrink_dev.size_bytes;
-    assert!(target_dev.size_bytes >= ssize * 2);
+    assert!(target_dev.size_bytes >= shrink_dev.size_bytes * 2);
 
     const STEPS: u64 = 10;
     const ITERS: usize = 5;
+    let max_data = shrink_dev.size_bytes * 2 - human_size_to_bytes("2G"); // subtract from max size to avoid overfilling the fs
     let mut execs = (0..STEPS)
-        .map(|i| (shrink_dev.size_bytes - human_size_to_bytes("500M")) * i / (STEPS - 1)) // subtract from max size to avoid overfilling the fs
+        .map(|i| max_data * i / (STEPS - 1))
         .flat_map(|size| iter::repeat_n(size, ITERS))
         .collect::<Vec<_>>();
-    execs.shuffle(&mut rng()); // try to spread external system load evenly across all sizes
+    // execs.shuffle(&mut rng()); // try to spread external system load evenly across all sizes
+
+    let prepared_data = format!("{out_path}/data");
+    prepare_data(&prepared_data, max_data / 2);
 
     let block_size = human_size_to_bytes("512k");
-    let mut csv = "mode,moved_bytes,duration_ms\n".to_string();
+    let mut csv = "mode,dev_a_bytes,dev_b_bytes,duration_ms\n".to_string();
     for data_written in execs.into_iter() {
         let mut shared = |mode: &str| {
             let primary_mount = if mode == "mv" { "/mnt/a" } else { "/mnt" };
@@ -162,26 +175,46 @@ fn data_movement_two_dev_nonuniform(devs: &[Dev], out_path: &str) {
             );
 
             // write data
-            let secondary_data = if data_written <= ssize / 2 {
+            let secondary_data = if data_written <= max_data / 4 {
                 data_written
-            } else if data_written <= ssize * 3 / 2 {
-                ssize / 2 + (data_written - ssize / 2) / 2
+            } else if data_written <= max_data * 3 / 4 {
+                max_data / 4 + (data_written - max_data / 4) / 2
             } else {
-                ssize
+                max_data / 2
             };
             let primary_data = data_written - secondary_data;
 
-            set_fg_target(&shrink_dev.path, Some(&secondary_dev.path));
-            write_data(secondary_data, &format!("{primary_mount}/foo"));
+            // println!(
+            //     "{} + {}",
+            //     bytes_to_human_size(secondary_data),
+            //     bytes_to_human_size(primary_data)
+            // );
 
-            set_fg_target(&shrink_dev.path, Some(&shrink_dev.path));
-            write_data(primary_data, &format!("{primary_mount}/bar"));
+            write_data(
+                secondary_data,
+                &prepared_data,
+                &format!("{primary_mount}/foo"),
+                Some(&secondary_dev.path),
+            );
+            write_data(
+                primary_data,
+                &prepared_data,
+                &format!("{primary_mount}/bar"),
+                Some(&shrink_dev.path),
+            );
 
-            set_fg_target(&shrink_dev.path, None);
+            sleep(Duration::from_secs(5)); // let fs usage reporting settle
+
+            let secondary_usage = device_usage(&secondary_dev.path, primary_mount);
+            let shrink_usage = device_usage(&shrink_dev.path, primary_mount);
 
             // add device c
             if mode == "mv" {
-                format_and_mount_bcachefs(&[(&target_dev.path, None)], block_size, "/mnt/b");
+                format_and_mount_bcachefs(
+                    &[(&target_dev.path, Some(shrink_dev.size_bytes * 2))],
+                    block_size,
+                    "/mnt/b",
+                );
             } else {
                 add_device(&target_dev.path, block_size)
             };
@@ -191,15 +224,15 @@ fn data_movement_two_dev_nonuniform(devs: &[Dev], out_path: &str) {
                 "shrink" => shrink_device(&shrink_dev.path, shrink_dev.size_bytes / 2),
                 "evacuate" => evacuate_device(&shrink_dev.path),
                 "mv" => {
-                    let mut mv = Command::new("mv");
-                    mv.arg("/mnt/a/*").arg("/mnt/b");
-                    run_silent(&mut mv).unwrap();
+                    fs::copy("/mnt/a/foo", "/mnt/b/foo").unwrap();
+                    fs::copy("/mnt/a/bar", "/mnt/b/bar").unwrap();
+
+                    fs::remove_file("/mnt/a/foo").unwrap();
+                    fs::remove_file("/mnt/a/bar").unwrap();
                 }
                 _ => unreachable!(),
             }
             let duration = start.elapsed();
-
-            let usage = device_usage(&target_dev.path, secondary_mount);
 
             // unmount
             unmount(primary_mount);
@@ -207,7 +240,10 @@ fn data_movement_two_dev_nonuniform(devs: &[Dev], out_path: &str) {
                 unmount(secondary_mount);
             }
 
-            let str = format!("{mode},{usage},{}\n", duration.as_millis());
+            let str = format!(
+                "{mode},{secondary_usage},{shrink_usage},{}\n",
+                duration.as_millis()
+            );
             print!("{str}");
             csv.push_str(&str);
         };
@@ -277,18 +313,6 @@ fn add_device(path: &Path, bucket_size: u64) {
     };
 }
 
-fn set_fg_target(fs_dev: &Path, dev: Option<&Path>) {
-    let mut command = Command::new("bcachefs");
-    command.args([
-        "set-fs-option".into(),
-        "--foreground_target".into(),
-        dev.map_or(String::from("none"), path_to_string),
-        path_to_string(fs_dev),
-    ]);
-
-    run_silent(&mut command).unwrap();
-}
-
 fn shrink_device(path: &Path, new_size: u64) {
     let mut command = Command::new("bcachefs");
     command.args([
@@ -309,22 +333,51 @@ fn evacuate_device(path: &Path) {
     run_silent(&mut command).unwrap();
 }
 
-/// Try to write `amount_bytes` bytes to /mnt/`relative_path` and return success
-fn write_data(amount_bytes: u64, path: &str) -> bool {
-    let mut command = Command::new("dd");
-    command.args([
-        "if=/dev/urandom".into(),
-        format!("of={path}"),
-        "bs=1M".into(),
-        format!("count={}", amount_bytes / (1024 * 1024)),
-    ]);
-    match run_silent(&mut command) {
-        Ok(()) => true,
-        Err(output) => {
-            eprintln!("Error writing data: {output:#?}");
-            false
-        }
+/// Create a file containing at least `amount_bytes` of random data at `path`. Re-uses any existing file at `path` if it is big enough.
+fn prepare_data(path: &str, amount_bytes: u64) {
+    let mut file = File::options().write(true).create(true).open(path).unwrap();
+
+    if file.metadata().unwrap().len() >= amount_bytes {
+        return;
     }
+
+    let mut buf = [0; 1024 * 1024]; // 1MiB
+
+    let mut remaining = usize::try_from(amount_bytes).unwrap();
+    while remaining > 0 {
+        let n = remaining.min(buf.len());
+        let start = Instant::now();
+        fastrand::fill(&mut buf[..n]);
+        file.write_all(&buf[..n]).unwrap();
+        remaining -= n;
+    }
+}
+
+/// Try to copy `amount_bytes` bytes from `source` to `path` and return success
+fn write_data(amount_bytes: u64, source: &str, destination: &str, target: Option<&Path>) -> bool {
+    let src = File::open(source).unwrap();
+    let mut dst = File::create(destination).unwrap();
+
+    if let Some(dev) = target {
+        let mut command = Command::new("bcachefs");
+        command.args([
+            "set-file-option".into(),
+            "--foreground_target".into(),
+            path_to_string(dev),
+            destination.into(),
+        ]);
+
+        run_silent(&mut command).unwrap();
+    }
+
+    let mut limited = src.take(amount_bytes);
+
+    if let Err(e) = io::copy(&mut limited, &mut dst) {
+        eprintln!("Error writing data: {e:#?}");
+        return false;
+    }
+
+    true
 }
 
 fn device_usage(device: &Path, mnt: &str) -> u64 {
@@ -339,7 +392,7 @@ fn device_usage(device: &Path, mnt: &str) -> u64 {
         .unwrap()
         .lines()
         .skip_while(|line| !line.starts_with("Device label"))
-        .find(|line| line.contains(&path_to_string(device)))
+        .find(|line| line.contains(&dev_str))
         .and_then(|line| line.split_whitespace().nth(6))
         .and_then(|str| str.parse().ok())
         .unwrap()
