@@ -275,8 +275,14 @@ fn format_and_mount_bcachefs(devs: &[(&Path, Option<u64>)], bucket_size: u64, mn
 
             base
         }));
+    let joined_devices = devs
+        .iter()
+        .map(|(path, _)| *path)
+        .map(path_to_string)
+        .collect::<Vec<_>>()
+        .join(":");
     let mut mount = Command::new("mount");
-    mount.arg(devs[0].0).arg(mnt);
+    mount.args(["-t", "bcachefs", &joined_devices, mnt]);
 
     run_silent(&mut fmt).unwrap();
     run_silent(&mut mount).unwrap();
