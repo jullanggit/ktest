@@ -147,12 +147,12 @@ fn data_movement_two_dev_nonuniform(devs: &[Dev], out_path: &str) {
 
     const STEPS: u64 = 10;
     const ITERS: usize = 5;
-    let max_data = shrink_dev.size_bytes * 2 - human_size_to_bytes("2G"); // subtract from max size to avoid overfilling the fs
+    let max_data = shrink_dev.size_bytes * 2 - human_size_to_bytes("1G"); // subtract from max size to avoid overfilling the fs
     let mut execs = (0..STEPS)
         .map(|i| max_data * i / (STEPS - 1))
         .flat_map(|size| iter::repeat_n(size, ITERS))
         .collect::<Vec<_>>();
-    // execs.shuffle(&mut rng()); // try to spread external system load evenly across all sizes
+    execs.shuffle(&mut rng()); // try to spread external system load evenly across all sizes
 
     let prepared_data = format!("{out_path}/data");
     prepare_data(&prepared_data, max_data / 2);
@@ -221,7 +221,7 @@ fn data_movement_two_dev_nonuniform(devs: &[Dev], out_path: &str) {
 
             let start = Instant::now();
             match mode {
-                "shrink" => shrink_device(&shrink_dev.path, shrink_dev.size_bytes / 2),
+                "shrink" => shrink_device(&shrink_dev.path, max_data / 4),
                 "evacuate" => evacuate_device(&shrink_dev.path),
                 "mv" => {
                     fs::copy("/mnt/a/foo", "/mnt/b/foo").unwrap();
