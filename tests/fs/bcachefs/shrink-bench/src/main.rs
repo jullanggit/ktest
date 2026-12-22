@@ -219,7 +219,7 @@ fn data_movement_different_fss(devs: &[Dev], out_path: &str) {
                 Fs::Btrfs => {
                     create_dir_all(mnt).unwrap();
                     let mut fmt = Command::new("mkfs.btrfs");
-                    fmt.args(["--force", "-K"]).arg(&bdev.path); // -K disables TRIM which mkfs.btrfs relies on but is broken in the ktest env
+                    fmt.args(["--force", "-K", "-m", "single"]).arg(&bdev.path); // -K disables TRIM which mkfs.btrfs relies on but is broken in the ktest env
 
                     let mut mount = Command::new("mount");
                     mount.args(["-t", "btrfs"]).arg(&bdev.path).arg(mnt);
@@ -609,6 +609,8 @@ fn write_data(amount_bytes: u64, source: &str, destination: &str, target: Option
         eprintln!("Error writing data: {e:#?}");
         return false;
     }
+
+    dst.sync_all();
 
     true
 }
