@@ -24,10 +24,11 @@
 
 use std::{
     env::args,
+    fmt::Display,
     fs::{self, File, create_dir, create_dir_all},
     io::{self, BufWriter, Read, Write},
     iter,
-    path::{Path, PathBuf},
+    path::{Display, Path, PathBuf},
     process::{Command, Output, Stdio},
     str::FromStr,
     thread::sleep,
@@ -56,10 +57,32 @@ fn main() {
     devs.sort_unstable_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
 
     // data_movement_single_dev(&devs, &out_path);
-    data_movement_two_dev_nonuniform(&devs, &out_path);
+    data_movement_different_fss(&devs, &out_path);
+    // data_movement_two_dev_nonuniform(&devs, &out_path);
+}
+
+enum BcachefsShrinkMode {
+    Mv,
+    Evacuate,
+    Shrink,
+}
+impl Display for BcachefsShrinkMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}",
+            match self {
+                Self::Mv => "mv",
+                Self::Evacuate => "evacuate",
+                Self::Shrink => "shrink",
+            }
+        )
+    }
 }
 
 fn data_movement_single_dev(devs: &[Dev], out_path: &str) {
+    use BcachefsShrinkMode::*;
+
     let biggest_dev_pair = [&devs[0], &devs[1]];
     let smaller_size = biggest_dev_pair[1].size_bytes;
 
@@ -77,9 +100,9 @@ fn data_movement_single_dev(devs: &[Dev], out_path: &str) {
     let block_size = human_size_to_bytes("512k");
     let mut csv = "mode,moved_bytes,duration_ms\n".to_string();
     for data_written in execs.into_iter() {
-        let mut shared = |mode: &str| {
-            let primary_mount = if mode == "mv" { "/mnt/a" } else { "/mnt" };
-            let secondary_mount = if mode == "mv" { "/mnt/b" } else { "/mnt" };
+        let mut shared = |mode: BcachefsShrinkMode| {
+            let primary_mount = if mode == Mv { "/mnt/a" } else { "/mnt" };
+            let secondary_mount = if mode == Mv { "/mnt/b" } else { "/mnt" };
 
             // fmt & mount device a
             format_and_mount_bcachefs(
@@ -96,7 +119,7 @@ fn data_movement_single_dev(devs: &[Dev], out_path: &str) {
             );
 
             // add device b
-            if mode == "mv" {
+            if mode == Mv {
                 format_and_mount_bcachefs(
                     &[(&biggest_dev_pair[1].path, None)],
                     block_size,
@@ -108,14 +131,13 @@ fn data_movement_single_dev(devs: &[Dev], out_path: &str) {
 
             let start = Instant::now();
             match mode {
-                "shrink" => shrink_device(&biggest_dev_pair[0].path, 512 * block_size),
-                "evacuate" => evacuate_device(&biggest_dev_pair[0].path),
-                "mv" => {
+                Shrink => shrink_device(&biggest_dev_pair[0].path, 512 * block_size),
+                Evacuate => evacuate_device(&biggest_dev_pair[0].path),
+                Mv => {
                     let mut mv = Command::new("mv");
                     mv.arg("/mnt/a/foo").arg("/mnt/b/foo");
                     run_silent(&mut mv).unwrap();
                 }
-                _ => unreachable!(),
             }
             let duration = start.elapsed();
 
@@ -123,7 +145,7 @@ fn data_movement_single_dev(devs: &[Dev], out_path: &str) {
 
             // unmount
             unmount(primary_mount);
-            if mode == "mv" {
+            if mode == Mv {
                 unmount(secondary_mount);
             }
 
@@ -131,23 +153,188 @@ fn data_movement_single_dev(devs: &[Dev], out_path: &str) {
             print!("{str}");
             csv.push_str(&str);
         };
-        shared("mv");
-        shared("evacuate");
-        shared("shrink");
+        shared(Mv);
+        shared(Evacuate);
+        shared(Shrink);
     }
 
     fs::write(format!("{out_path}/data-movement-single-dev.csv"), csv).unwrap();
 }
 
+fn data_movement_different_fss(devs: &[Dev], out_path: &str) {
+    let [bdev, sdev] = [&devs[0], &devs[1]];
+    let smaller_size = sdev.size_bytes;
+    assert!(bdev.size_bytes >= smaller_size * 2);
+
+    enum Fs {
+        Bcachefs,
+        Btrfs,
+        Ext4,
+    }
+    impl Display for Fs {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "{}",
+                match self {
+                    Fs::Bcachefs => "bcachefs",
+                    Fs::Btrfs => "btrfs",
+                    Fs::Ext4 => "ext4",
+                }
+            )
+        }
+    }
+
+    const STEPS: u64 = 10;
+    const ITERS: usize = 5;
+
+    let freespace = human_size_to_bytes("500M"); // subtract from max size to avoid overfilling the fs
+    let max_data = smaller_size - freespace;
+    let mut execs = (0..STEPS)
+        .map(|i| max_data * i / (STEPS - 1))
+        .flat_map(|size| iter::repeat_n(size, ITERS))
+        .collect::<Vec<_>>();
+    execs.shuffle(&mut rng()); // try to spread external system load evenly across all sizes
+
+    let prepared_data = format!("{out_path}/data");
+    prepare_data(&prepared_data, smaller_size);
+
+    let block_size = human_size_to_bytes("512k");
+    let mut csv = "mode,moved_bytes,duration_ms\n".to_string();
+    for data_written in execs.into_iter() {
+        let mut shared = |fs: Fs| {
+            let mnt = "/mnt";
+
+            // fmt & mount device a
+            match fs {
+                Fs::Bcachefs => format_and_mount_bcachefs(&[(&bdev.path, None)], block_size, mnt),
+                Fs::Btrfs => {
+                    create_dir_all(mnt).unwrap();
+                    let mut fmt = Command::new("mkfs.btrfs");
+                    fmt.arg("--force").arg(bdev.path);
+
+                    let mut mount = Command::new("mount");
+                    mount.arg(bdev.path).arg(mnt);
+
+                    run_silent(&mut fmt).unwrap();
+                    run_silent(&mut mount).unwrap();
+                }
+                Fs::Ext4 => {
+                    create_dir_all(mnt).unwrap();
+                    let mut fmt = Command::new("mkfs.ext4");
+                    fmt.arg(bdev.path);
+
+                    let mut mount = Command::new("mount");
+                    mount.arg(bdev.path).arg(mnt);
+
+                    run_silent(&mut fmt).unwrap();
+                    run_silent(&mut mount).unwrap();
+                }
+            }
+
+            write_data(data_written, &prepared_data, &format!("{mnt}/foo"), None);
+
+            /* ext4 is single-fs, so to emulate the same amount of shrinking we double
+             * the amount of data written, remove the first copy and then have shrink
+             * move the second one in it's place. Inbetween the first and second copy
+             * we place & remove a buffer so that the shrink amount doesn't have to be
+             * perfectly precise */
+            if fs == Fs::Ext4 {
+                write_data(freespace, &prepared_data, &format!("{mnt}/padding"), None);
+                write_data(data_written, &prepared_data, &format!("{mnt}/bar"), None);
+                fs::remove_file(format!("{mnt}/foo"));
+                fs::remove_file(format!("{mnt}/padding"));
+            }
+
+            // add device b
+            match fs {
+                Fs::Bcachefs => add_device(&sdev.path, block_size),
+                Fs::Btrfs => {
+                    let mut command = Command::new("btrfs");
+                    command.args([
+                        "device".into(),
+                        "add".into(),
+                        "--force".into(),
+                        "/mnt".into(), // fs
+                        path_to_string(&sdev.path),
+                    ]);
+                }
+                Fs::Ext4 => {}
+            }
+
+            let start = Instant::now();
+            match fs {
+                Fs::Bcachefs => shrink_device(&bdev.path, 512 * block_size),
+                Fs::Btrfs => {
+                    let mut command = Command::new("btrfs");
+                    command.args([
+                        "filesystem".into(),
+                        "resize".into(),
+                        path_to_string(&bdev.path),
+                        human_size_to_bytes("109M").to_string(), // minimum
+                    ]);
+
+                    run_silent(&mut command).unwrap();
+                }
+                Fs::Ext4 => {
+                    let mut command = Command::new("resize2fs");
+                    command.args([
+                        path_to_string(&bdev.path),
+                        format!("{}s", (data_written + freespace / 2) / 512),
+                    ]);
+
+                    run_silent(&mut command).unwrap();
+                }
+            }
+            let duration = start.elapsed();
+
+            let usage = match fs {
+                Fs::Bcachefs => device_usage(&sdev.path, mnt),
+                Fs::Btrfs => {
+                    let dev_str = path_to_string(&sdev.path);
+                    assert!(dev_str.split_whitespace().count() == 1);
+
+                    let mut command = Command::new("btrfs");
+                    command.args(["filesystem", "usage", "-b", "-T", mnt]);
+                    let output = command.output().unwrap();
+                    assert!(output.status.success(), "{output:#?}");
+                    String::from_utf8(output.stdout)
+                        .unwrap()
+                        .lines()
+                        .find(|line| line.contains(&dev_str))
+                        .and_then(|line| line.split_whitespace().nth(3))
+                        .and_then(|str| str.parse().ok())
+                        .unwrap()
+                }
+                Fs::Ext4 => data_written,
+            };
+
+            // unmount
+            unmount(mnt);
+
+            let str = format!("{fs},{usage},{}\n", duration.as_millis());
+            print!("{str}");
+            csv.push_str(&str);
+        };
+        shared(Fs::Ext4);
+        shared(Fs::Btrfs);
+        shared(Fs::Bcachefs);
+    }
+
+    fs::write(format!("{out_path}/data-movement-different-fss.csv"), csv).unwrap();
+}
+
 /// Benchmarks data movement on a two-device setup with increasing varying amounts of data:
 /// First dev a gets filled to half, then both dev a and b get filled equally until dev a is full, then dev b gets filled
 fn data_movement_two_dev_nonuniform(devs: &[Dev], out_path: &str) {
+    use BcachefsShrinkMode::*;
+
     let [target_dev, secondary_dev, shrink_dev] = [&devs[0], &devs[1], &devs[2]];
     assert!(target_dev.size_bytes >= shrink_dev.size_bytes * 2);
 
     const STEPS: u64 = 10;
     const ITERS: usize = 5;
-    let max_data = shrink_dev.size_bytes * 2 - human_size_to_bytes("1G"); // subtract from max size to avoid overfilling the fs
+    let max_data = shrink_dev.size_bytes * 2 - human_size_to_bytes("500M"); // subtract from max size to avoid overfilling the fs
     let mut execs = (0..STEPS)
         .map(|i| max_data * i / (STEPS - 1))
         .flat_map(|size| iter::repeat_n(size, ITERS))
@@ -160,9 +347,9 @@ fn data_movement_two_dev_nonuniform(devs: &[Dev], out_path: &str) {
     let block_size = human_size_to_bytes("512k");
     let mut csv = "mode,dev_a_bytes,dev_b_bytes,duration_ms\n".to_string();
     for data_written in execs.into_iter() {
-        let mut shared = |mode: &str| {
-            let primary_mount = if mode == "mv" { "/mnt/a" } else { "/mnt" };
-            let secondary_mount = if mode == "mv" { "/mnt/b" } else { "/mnt" };
+        let mut shared = |mode: BcachefsShrinkMode| {
+            let primary_mount = if mode == Mv { "/mnt/a" } else { "/mnt" };
+            let secondary_mount = if mode == Mv { "/mnt/b" } else { "/mnt" };
 
             // fmt & mount device a & b
             format_and_mount_bcachefs(
@@ -209,7 +396,7 @@ fn data_movement_two_dev_nonuniform(devs: &[Dev], out_path: &str) {
             let shrink_usage = device_usage(&shrink_dev.path, primary_mount);
 
             // add device c
-            if mode == "mv" {
+            if mode == Mv {
                 format_and_mount_bcachefs(
                     &[(&target_dev.path, Some(shrink_dev.size_bytes * 2))],
                     block_size,
@@ -221,9 +408,9 @@ fn data_movement_two_dev_nonuniform(devs: &[Dev], out_path: &str) {
 
             let start = Instant::now();
             match mode {
-                "shrink" => shrink_device(&shrink_dev.path, max_data / 4),
-                "evacuate" => evacuate_device(&shrink_dev.path),
-                "mv" => {
+                Shrink => shrink_device(&shrink_dev.path, max_data / 4),
+                Evacuate => evacuate_device(&shrink_dev.path),
+                Mv => {
                     fs::copy("/mnt/a/foo", "/mnt/b/foo").unwrap();
                     fs::copy("/mnt/a/bar", "/mnt/b/bar").unwrap();
 
@@ -236,7 +423,7 @@ fn data_movement_two_dev_nonuniform(devs: &[Dev], out_path: &str) {
 
             // unmount
             unmount(primary_mount);
-            if mode == "mv" {
+            if mode == Mv {
                 unmount(secondary_mount);
             }
 
@@ -247,9 +434,9 @@ fn data_movement_two_dev_nonuniform(devs: &[Dev], out_path: &str) {
             print!("{str}");
             csv.push_str(&str);
         };
-        shared("mv");
-        shared("evacuate");
-        shared("shrink");
+        shared(Mv);
+        shared(Evacuate);
+        shared(Shrink);
     }
 
     fs::write(format!("{out_path}/data-movement.csv"), csv).unwrap();
