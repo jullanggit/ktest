@@ -277,6 +277,15 @@ fn data_movement_different_fss(devs: &[Dev], out_path: &str) {
                 Fs::Ext4 => 0,
             };
 
+            if fs == Fs::Ext4 {
+                unmount(mnt);
+
+                let mut fsck = Command::new("e2fsck");
+                fsck.args(["-f", "-p"]).arg(&bdev.path);
+
+                run_silent(&mut fsck).unwrap();
+            }
+
             let start = Instant::now();
             match fs {
                 Fs::Bcachefs => shrink_device(&bdev.path, remaining),
@@ -292,11 +301,6 @@ fn data_movement_different_fss(devs: &[Dev], out_path: &str) {
                     run_silent(&mut command).unwrap();
                 }
                 Fs::Ext4 => {
-                    unmount(mnt);
-
-                    let mut fsck = Command::new("e2fsck");
-                    fsck.args(["-f", "-p"]).arg(&bdev.path);
-
                     let mut resize = Command::new("resize2fs");
                     resize.args([
                         path_to_string(&bdev.path),
@@ -304,8 +308,13 @@ fn data_movement_different_fss(devs: &[Dev], out_path: &str) {
                         format!("{}s", (data_written + freespace / 2) / 512),
                     ]);
 
-                    run_silent(&mut fsck).unwrap();
                     run_silent(&mut resize).unwrap();
+                    let dev = File::options()
+                        .read(true)
+                        .write(true)
+                        .open(&bdev.path)
+                        .unwrap();
+                    dev.sync_all().unwrap();
                 }
             }
             let duration = start.elapsed();
@@ -449,7 +458,6 @@ fn data_movement_two_dev_nonuniform(devs: &[Dev], out_path: &str) {
                     fs::remove_file("/mnt/a/foo").unwrap();
                     fs::remove_file("/mnt/a/bar").unwrap();
                 }
-                _ => unreachable!(),
             }
             let duration = start.elapsed();
 
