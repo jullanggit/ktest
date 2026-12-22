@@ -26,7 +26,7 @@ use std::{
     env::args,
     fmt::Display,
     fs::{self, File, create_dir, create_dir_all},
-    io::{self, BufWriter, Read, Write},
+    io::{self, BufWriter, Read, Seek, Write},
     iter,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
@@ -250,8 +250,8 @@ fn data_movement_different_fss(devs: &[Dev], out_path: &str) {
             if fs == Fs::Ext4 {
                 write_data(freespace, &prepared_data, &format!("{mnt}/padding"), None);
                 write_data(data_written, &prepared_data, &format!("{mnt}/bar"), None);
-                fs::remove_file(format!("{mnt}/foo"));
-                fs::remove_file(format!("{mnt}/padding"));
+                fs::remove_dir_all(format!("{mnt}/foo"));
+                fs::remove_dir_all(format!("{mnt}/padding"));
             }
 
             // add device b
@@ -596,31 +596,41 @@ fn prepare_data(path: &str, amount_bytes: u64) {
 
 /// Try to copy `amount_bytes` bytes from `source` to `path` and return success
 fn write_data(amount_bytes: u64, source: &str, destination: &str, target: Option<&Path>) -> bool {
-    let src = File::open(source).unwrap();
-    let mut dst = File::create(destination).unwrap();
+    let mut src = File::open(source).unwrap();
+    create_dir_all(destination).unwrap();
 
-    if let Some(dev) = target {
-        let mut command = Command::new("bcachefs");
-        command.args([
-            "set-file-option".into(),
-            "--foreground_target".into(),
-            path_to_string(dev),
-            destination.into(),
-        ]);
+    let bs = human_size_to_bytes("16k");
 
-        run_silent(&mut command).unwrap();
+    for i in 0..(amount_bytes / bs) {
+        let mut dst_path = format!("{destination}/{i}");
+        let mut dst = File::create(&dst_path).unwrap();
+
+        if let Some(dev) = target {
+            let mut command = Command::new("bcachefs");
+            command.args([
+                "set-file-option".into(),
+                "--foreground_target".into(),
+                path_to_string(dev),
+                dst_path.into(),
+            ]);
+
+            run_silent(&mut command).unwrap();
+        }
+
+        let mut limited = std::io::Read::by_ref(&mut src).take(bs);
+
+        if let Err(e) = io::copy(&mut limited, &mut dst) {
+            eprintln!("Error writing data: {e:#?}");
+            return false;
+        }
     }
 
-    let mut limited = src.take(amount_bytes);
-
-    if let Err(e) = io::copy(&mut limited, &mut dst) {
-        eprintln!("Error writing data: {e:#?}");
-        return false;
+    if let Err(out) = run_silent(Command::new("sync").arg("-f").arg(destination)) {
+        eprintln!("sync -f failed: {}", String::from_utf8_lossy(&out.stderr));
+        false
+    } else {
+        true
     }
-
-    dst.sync_all();
-
-    true
 }
 
 fn device_usage(device: &Path, mnt: &str) -> u64 {
