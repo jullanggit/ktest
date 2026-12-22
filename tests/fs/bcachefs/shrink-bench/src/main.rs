@@ -190,7 +190,7 @@ fn data_movement_different_fss(devs: &[Dev], out_path: &str) {
     const STEPS: u64 = 10;
     const ITERS: usize = 5;
 
-    let freespace = human_size_to_bytes("500M"); // subtract from max size to avoid overfilling the fs
+    let freespace = human_size_to_bytes("768M"); // subtract from max size to avoid overfilling the fs
     let max_data = smaller_size - freespace;
     let mut execs = (0..STEPS)
         .map(|i| max_data * i / (STEPS - 1))
@@ -202,10 +202,16 @@ fn data_movement_different_fss(devs: &[Dev], out_path: &str) {
     prepare_data(&prepared_data, smaller_size);
 
     let block_size = human_size_to_bytes("512k");
-    let mut csv = "mode,moved_bytes,duration_ms\n".to_string();
+    let mut csv = "mode,moved_bytes,usage_bytes,duration_ms\n".to_string();
     for data_written in execs.into_iter() {
         let mut shared = |fs: Fs| {
             let mnt = "/mnt";
+
+            let [sdev, bdev] = if fs == Fs::Ext4 {
+                [sdev, bdev]
+            } else {
+                [bdev, sdev] // write data to smaller dev, evacuate to larger
+            };
 
             // fmt & mount device a
             match fs {
@@ -265,15 +271,21 @@ fn data_movement_different_fss(devs: &[Dev], out_path: &str) {
                 Fs::Ext4 => {}
             }
 
+            let remaining = match fs {
+                Fs::Bcachefs => 512 * block_size,
+                Fs::Btrfs => human_size_to_bytes("256M"),
+                Fs::Ext4 => 0,
+            };
+
             let start = Instant::now();
             match fs {
-                Fs::Bcachefs => shrink_device(&bdev.path, 512 * block_size),
+                Fs::Bcachefs => shrink_device(&bdev.path, remaining),
                 Fs::Btrfs => {
                     let mut command = Command::new("btrfs");
                     command.args([
                         "filesystem".into(),
                         "resize".into(),
-                        format!("1:{}", human_size_to_bytes("256M")), // minimum
+                        format!("1:{}", remaining), // minimum
                         mnt.into(),
                     ]);
 
@@ -282,14 +294,18 @@ fn data_movement_different_fss(devs: &[Dev], out_path: &str) {
                 Fs::Ext4 => {
                     unmount(mnt);
 
-                    let mut command = Command::new("resize2fs");
-                    command.args([
+                    let mut fsck = Command::new("e2fsck");
+                    fsck.args(["-f", "-p"]).arg(&bdev.path);
+
+                    let mut resize = Command::new("resize2fs");
+                    resize.args([
                         path_to_string(&bdev.path),
                         "-s".into(),
                         format!("{}s", (data_written + freespace / 2) / 512),
                     ]);
 
-                    run_silent(&mut command).unwrap();
+                    run_silent(&mut fsck).unwrap();
+                    run_silent(&mut resize).unwrap();
                 }
             }
             let duration = start.elapsed();
@@ -324,7 +340,11 @@ fn data_movement_different_fss(devs: &[Dev], out_path: &str) {
             // unmount
             unmount(mnt);
 
-            let str = format!("{fs},{usage},{}\n", duration.as_millis());
+            let str = format!(
+                "{fs},{},{usage},{}\n",
+                data_written.saturating_sub(remaining),
+                duration.as_millis()
+            );
             print!("{str}");
             csv.push_str(&str);
         };
