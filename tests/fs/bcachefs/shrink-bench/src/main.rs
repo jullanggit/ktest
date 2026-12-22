@@ -28,7 +28,7 @@ use std::{
     fs::{self, File, create_dir, create_dir_all},
     io::{self, BufWriter, Read, Write},
     iter,
-    path::{Display, Path, PathBuf},
+    path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     str::FromStr,
     thread::sleep,
@@ -61,6 +61,7 @@ fn main() {
     // data_movement_two_dev_nonuniform(&devs, &out_path);
 }
 
+#[derive(PartialEq)]
 enum BcachefsShrinkMode {
     Mv,
     Evacuate,
@@ -166,6 +167,7 @@ fn data_movement_different_fss(devs: &[Dev], out_path: &str) {
     let smaller_size = sdev.size_bytes;
     assert!(bdev.size_bytes >= smaller_size * 2);
 
+    #[derive(PartialEq)]
     enum Fs {
         Bcachefs,
         Btrfs,
@@ -211,10 +213,10 @@ fn data_movement_different_fss(devs: &[Dev], out_path: &str) {
                 Fs::Btrfs => {
                     create_dir_all(mnt).unwrap();
                     let mut fmt = Command::new("mkfs.btrfs");
-                    fmt.arg("--force").arg(bdev.path);
+                    fmt.args(["--force", "-K"]).arg(&bdev.path); // -K disables TRIM which mkfs.btrfs relies on but is broken in the ktest env
 
                     let mut mount = Command::new("mount");
-                    mount.arg(bdev.path).arg(mnt);
+                    mount.args(["-t", "btrfs"]).arg(&bdev.path).arg(mnt);
 
                     run_silent(&mut fmt).unwrap();
                     run_silent(&mut mount).unwrap();
@@ -222,10 +224,10 @@ fn data_movement_different_fss(devs: &[Dev], out_path: &str) {
                 Fs::Ext4 => {
                     create_dir_all(mnt).unwrap();
                     let mut fmt = Command::new("mkfs.ext4");
-                    fmt.arg(bdev.path);
+                    fmt.arg("-F").arg(&bdev.path);
 
                     let mut mount = Command::new("mount");
-                    mount.arg(bdev.path).arg(mnt);
+                    mount.args(["-t", "ext4"]).arg(&bdev.path).arg(mnt);
 
                     run_silent(&mut fmt).unwrap();
                     run_silent(&mut mount).unwrap();
@@ -255,9 +257,10 @@ fn data_movement_different_fss(devs: &[Dev], out_path: &str) {
                         "device".into(),
                         "add".into(),
                         "--force".into(),
-                        "/mnt".into(), // fs
                         path_to_string(&sdev.path),
+                        "/mnt".into(),
                     ]);
+                    run_silent(&mut command).unwrap();
                 }
                 Fs::Ext4 => {}
             }
@@ -270,16 +273,19 @@ fn data_movement_different_fss(devs: &[Dev], out_path: &str) {
                     command.args([
                         "filesystem".into(),
                         "resize".into(),
-                        path_to_string(&bdev.path),
-                        human_size_to_bytes("109M").to_string(), // minimum
+                        format!("1:{}", human_size_to_bytes("256M")), // minimum
+                        mnt.into(),
                     ]);
 
                     run_silent(&mut command).unwrap();
                 }
                 Fs::Ext4 => {
+                    unmount(mnt);
+
                     let mut command = Command::new("resize2fs");
                     command.args([
                         path_to_string(&bdev.path),
+                        "-s".into(),
                         format!("{}s", (data_written + freespace / 2) / 512),
                     ]);
 
@@ -302,8 +308,14 @@ fn data_movement_different_fss(devs: &[Dev], out_path: &str) {
                         .unwrap()
                         .lines()
                         .find(|line| line.contains(&dev_str))
-                        .and_then(|line| line.split_whitespace().nth(3))
-                        .and_then(|str| str.parse().ok())
+                        .and_then(|line| line.split_whitespace().nth(2))
+                        .and_then(|str| {
+                            if str == "-" {
+                                Some(0)
+                            } else {
+                                str.parse().ok()
+                            }
+                        })
                         .unwrap()
                 }
                 Fs::Ext4 => data_written,
@@ -478,7 +490,15 @@ fn format_and_mount_bcachefs(devs: &[(&Path, Option<u64>)], bucket_size: u64, mn
 fn unmount(mnt: &str) {
     let mut command = Command::new("umount");
     command.arg(mnt);
-    run_silent(&mut command).unwrap();
+    if let Err(output) = run_silent(&mut command) {
+        // already not mounted - goal already achieved
+        assert!(
+            String::from_utf8(output.stderr.clone())
+                .unwrap()
+                .contains("not mounted"),
+            "{output:#?}"
+        )
+    };
 }
 
 fn add_device(path: &Path, bucket_size: u64) {
