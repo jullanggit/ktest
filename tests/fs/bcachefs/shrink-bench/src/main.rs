@@ -317,6 +317,7 @@ fn data_movement_different_fss(devs: &[Dev], out_path: &str) {
                     dev.sync_all().unwrap();
                 }
             }
+            fs::write("/proc/sys/vm/drop_caches", "3\n").unwrap();
             let duration = start.elapsed();
 
             let usage = match fs {
