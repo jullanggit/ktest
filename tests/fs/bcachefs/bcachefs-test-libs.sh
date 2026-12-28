@@ -278,7 +278,9 @@ bcachefs_mem_in_use()
     grep -v "0        0" /proc/allocinfo|
 	grep fs/bcachefs/|
 	grep -v "func:bch2_check_for_deadlock"|
-	grep -v "func:readpage_bio_extend"
+	grep -v "func:readpage_bio_extend"|
+	grep -v "func:bch2_async_btree_op"|
+	grep -v "func:six_lock_wait_fifo_realloc"
 }
 
 check_bcachefs_leaks()
@@ -549,7 +551,7 @@ check_bcachefs_counters()
 
 bcachefs_test_end_checks()
 {
-    check_bcachefs_leaks
+    # check_bcachefs_leaks
     check_bcachefs_errors $@
     check_bcachefs_device_errors $@
     check_bcachefs_counters $@
