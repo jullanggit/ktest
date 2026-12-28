@@ -10,7 +10,8 @@
 use std::{
     collections::HashMap,
     fmt::Display,
-    fs::{self, remove_file},
+    fs::{self, File, remove_file},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     println,
     process::{Command, Stdio},
@@ -21,7 +22,7 @@ use std::{
 
 use clap::{Parser, ValueEnum};
 use log::log_enabled;
-use rand::{Rng, RngCore, SeedableRng, rngs::SmallRng, seq::SliceRandom, thread_rng};
+use rand::{Rng, SeedableRng, rngs::SmallRng, seq::SliceRandom, thread_rng};
 
 use crate::alloc::max_data;
 
@@ -83,12 +84,38 @@ fn main() {
     let seed = cli.seed.unwrap_or_else(|| thread_rng().r#gen());
     println!("Using seed: {seed}");
     let mut rng = SmallRng::seed_from_u64(seed);
+    prepare_data(&mut rng);
 
     let fs_info = make_fs(&cli, &mut rng);
     mount_fs(&cli);
     run_operations(&cli, fs_info, &mut rng);
     fsck(&cli);
     unmount_fs(&cli);
+}
+
+const PREPARED_DATA_PATH: &str = "/tmp/random";
+const PREPARED_DATA_AMOUNT: u64 = 1024 * 1024 * 1024; // 1 GB
+fn prepare_data(rng: &mut SmallRng) {
+    let mut file = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(PREPARED_DATA_PATH)
+        .unwrap();
+
+    if file.metadata().unwrap().len() >= PREPARED_DATA_AMOUNT {
+        return;
+    }
+
+    let mut buf = [0; 1024 * 1024]; // 1MiB
+
+    let mut remaining = usize::try_from(PREPARED_DATA_AMOUNT).unwrap();
+    while remaining > 0 {
+        let n = remaining.min(buf.len());
+        rng.fill(&mut buf[..n]);
+        file.write_all(&buf[..n]).unwrap();
+        remaining -= n;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -393,9 +420,7 @@ fn make_num_files(
 
     if log_enabled!(log::Level::Debug) {
         let mut command = Command::new("bcachefs");
-        command
-            .args(["fs", "usage", "-h", "--all"])
-            .arg(&mountpoint);
+        command.args(["fs", "usage", "-h", "--all"]).arg(mountpoint);
 
         let usage = String::from_utf8(command.output().unwrap().stdout).unwrap();
         println!("{usage}");
@@ -403,10 +428,14 @@ fn make_num_files(
 }
 
 fn write_random(path: &Path, amount: u64, rng: &mut SmallRng) {
-    let mut data = vec![0u8; amount as usize];
-    rng.fill_bytes(&mut data);
+    let mut src = File::open(PREPARED_DATA_PATH).unwrap();
+    let mut dst = File::create(path).unwrap();
 
-    fs::write(path, data).unwrap();
+    let offset = rng.gen_range(0..PREPARED_DATA_AMOUNT - amount);
+    src.seek(SeekFrom::Start(offset)).unwrap();
+    let mut limited = src.take(amount);
+
+    io::copy(&mut limited, &mut dst).unwrap();
 }
 
 /// wait for reconcile to finish
