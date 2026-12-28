@@ -56,9 +56,9 @@ fn main() {
         .collect::<Vec<_>>();
     devs.sort_unstable_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
 
-    // data_movement_single_dev(&devs, &out_path);
+    data_movement_single_dev(&devs, &out_path);
     data_movement_different_fss(&devs, &out_path);
-    // data_movement_two_dev_nonuniform(&devs, &out_path);
+    data_movement_two_dev_nonuniform(&devs, &out_path);
 }
 
 #[derive(PartialEq)]
