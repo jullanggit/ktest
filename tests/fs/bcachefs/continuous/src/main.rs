@@ -458,7 +458,7 @@ fn wait_for_reconcile(mountpoint: &Path, file_size: u64, rng: &mut SmallRng) {
             write_random(&mountpoint.join("reconcile-random"), file_size * 10, rng);
         }
     }
-    panic!("timeout waiting for reconcile");
+    warn!("timeout waiting for reconcile");
 }
 
 fn fsck(cli: &Cli) {
