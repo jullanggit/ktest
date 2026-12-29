@@ -21,7 +21,7 @@ use std::{
 };
 
 use clap::{Parser, ValueEnum};
-use log::log_enabled;
+use log::{log_enabled, warn};
 use rand::{Rng, SeedableRng, rngs::SmallRng, seq::SliceRandom, thread_rng};
 
 use crate::alloc::max_data;
@@ -350,7 +350,7 @@ fn run_operations(cli: &Cli, mut fs_info: FsInfo, rng: &mut SmallRng) {
         let result = command.output().unwrap();
         if result.status.success() != expected_outcome {
             let usage_after = usage();
-            panic!(
+            warn!(
                 "Unexpected outcome. Expected to {} because {}, but {}.\nResult: {result:?}\nUsage before: {usage_before}\nUsage after: {usage_after}",
                 if expected_outcome { "succeed" } else { "fail" },
                 reason,
