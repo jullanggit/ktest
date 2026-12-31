@@ -2,9 +2,7 @@
   description = "Flake for ktest kernel builds";
 
   inputs = {
-    host.url = "git+file:///etc/nixos";
-
-    nixpkgs.follows = "host/nixpkgs";
+    nixpkgs.url = "github:NixOS/nixpkgs";
     utils.url = "github:numtide/flake-utils";
     src.url = "https://evilpiepirate.org/git/bcachefs.git";
     src.flake = false;
