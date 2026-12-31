@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+
+. $(dirname $(readlink -e ${BASH_SOURCE[0]}))/bcachefs-test-libs.sh
+
+config-scratch-devs 3G
+config-scratch-devs 2G
+config-scratch-devs 1G
+config-scratch-devs 1G
+
+test_wait() {
+    sleep 10d
+}
+
+main "$@"
